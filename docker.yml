@@ -1,0 +1,130 @@
+
+services:
+  # ── AI Runtime ──────────────────────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
+  # ── Message Broker ──────────────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"   # Management UI
+    environment:
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: admin
+      RABBITMQ_DEFAULT_VHOST: msgplatform
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./config/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ── State / Cache / Streams ─────────────────────────────────────────────────
+  redis:
+    image: redis:7.2-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+      - ./config/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    command: redis-server /usr/local/etc/redis/redis.conf
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ── Main API ────────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: msg_api
+    ports:
+      - "8000:8000"
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/msgplatform
+      - REDIS_URL=redis://redis:6379
+      - LOG_LEVEL=info
+    depends_on:
+      - rabbitmq
+      - redis
+      - ollama
+    volumes:
+      - ./:/app
+    restart: unless-stopped
+
+  # ── Agent Worker ────────────────────────────────────────────────────────────
+  agent_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/msgplatform
+      - REDIS_URL=redis://redis:6379
+      - WORKER_CONCURRENCY=4
+    depends_on:
+      - rabbitmq
+      - redis
+      - ollama
+    volumes:
+      - ./:/app
+    restart: unless-stopped
+    deploy:
+      replicas: 2   # scale horizontally
+
+  # ── Delivery Worker (SMS/iMessage sim) ─────────────────────────────────────
+  delivery_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: delivery_worker
+    command: python -m workers.delivery_worker
+    environment:
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/msgplatform
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      - rabbitmq
+      - redis
+    restart: unless-stopped
+
+  # ── Observability ──────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+
+volumes:
+  ollama_data:
+  rabbitmq_data:
+  redis_data:
+  grafana_data:
